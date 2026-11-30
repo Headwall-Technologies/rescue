@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>Ski Patrol Emergency Locator</title>
+
+  <!-- Installable web app (PWA) -->
+  <link rel="manifest" href="manifest.json">
+  <meta name="theme-color" content="#1a1a1a">
+  <link rel="icon" type="image/png" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Ski Patrol">
+
+  <style>
+    :root {
+      --bg: #1a1a1a;
+      --card: #2a2a2a;
+      --text: #ffffff;
+      --muted: #aaaaaa;
+      --red: #d9534f;
+      --amber: #f0ad4e;
+      --green: #5cb85c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      text-align: center;
+      margin: 0;
+      padding: max(24px, env(safe-area-inset-top)) 16px 24px;
+      background-color: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    .card {
+      background: var(--card);
+      border-radius: 12px;
+      padding: 24px;
+      max-width: 420px;
+      margin: 0 auto;
+      box-shadow: 0 4px 15px rgba(0,0,0,0.5);
+    }
+    h1 { font-size: 1.5rem; margin: 0 0 8px; }
+    #status { font-size: 1.1rem; margin: 16px 0 8px; color: var(--amber); }
+    #accuracyHint { font-size: 0.95rem; margin: 0 0 12px; color: var(--muted); min-height: 1.2em; }
+    .coords {
+      font-family: ui-monospace, Menlo, monospace;
+      font-size: 0.95rem;
+      color: var(--muted);
+      word-break: break-word;
+      min-height: 1.2em;
+    }
+    .btn {
+      display: block;
+      width: 100%;
+      border: 0;
+      font-size: 1.25rem;
+      font-weight: bold;
+      text-decoration: none;
+      padding: 18px 24px;
+      border-radius: 8px;
+      margin-top: 20px;
+      cursor: pointer;
+      color: #fff;
+    }
+    .btn-sms { background-color: var(--red); }
+    .btn-sms[aria-disabled="true"] { opacity: 0.4; pointer-events: none; }
+    .btn-secondary {
+      background: transparent;
+      border: 2px solid var(--muted);
+      color: var(--text);
+      font-size: 1rem;
+      padding: 12px 20px;
+    }
+    .hidden { display: none !important; }
+    #netStatus { margin-top: 16px; font-size: 0.85rem; color: var(--muted); }
+    .footer { margin-top: 20px; font-size: 0.8rem; color: var(--muted); max-width: 420px; margin-left: auto; margin-right: auto; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Ski Patrol Emergency</h1>
+
+    <p id="status">Starting…</p>
+    <p id="accuracyHint"></p>
+    <div id="coordDisplay" class="coords"></div>
+
+    <!-- Disabled until a GPS fix is available -->
+    <a id="smsButton" class="btn btn-sms" href="#" target="_top" aria-disabled="true">
+      SEND LOCATION VIA SMS
+    </a>
+
+    <button id="retryButton" class="btn btn-secondary hidden" type="button">Retry GPS</button>
+
+    <p id="netStatus"></p>
+  </div>
+
+  <p class="footer">
+    If you cannot send a text, call 911 or flag down a lift operator.
+  </p>
+
+  <script>
+    // ===== Configuration =====
+    // Patrol duty cell number (E.164 format)
+    const PATROL_PHONE = "+13392237955";
+
+    // A fix at or under this accuracy (meters) is considered good enough to stop refining
+    const GOOD_ACCURACY_M = 15;
+    // Stop watching GPS after this long to save battery; the best fix is kept
+    const MAX_WATCH_MS = 90 * 1000;
+    // If no fix at all arrives in this long, show a hint and the retry button
+    const NO_FIX_HINT_MS = 20 * 1000;
+
+    // ===== Elements =====
+    const statusEl   = document.getElementById('status');
+    const hintEl     = document.getElementById('accuracyHint');
+    const coordEl    = document.getElementById('coordDisplay');
+    const smsBtn     = document.getElementById('smsButton');
+    const retryBtn   = document.getElementById('retryButton');
+    const netEl      = document.getElementById('netStatus');
+
+    let watchId = null;
+    let bestFix = null;
+    let stopTimer = null;
+    let noFixTimer = null;
+
+    function setStatus(text, color) {
+      statusEl.textContent = text;
+      statusEl.style.color = color || 'var(--amber)';
+    }
+
+    function isIOS() {
+      // iPadOS 13+ reports itself as "MacIntel" with touch support
+      return /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+             (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    }
+
+    function buildSmsUri(fix) {
+      const lat = fix.coords.latitude.toFixed(6);
+      const lng = fix.coords.longitude.toFixed(6);
+      const acc = Math.round(fix.coords.accuracy);
+      const time = new Date(fix.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+      let body = `SKI PATROL RESCUE: I need assistance. ` +
+                 `https://maps.google.com/?q=${lat},${lng} ` +
+                 `(Lat ${lat}, Lng ${lng}, ±${acc}m, at ${time})`;
+
+      if (fix.coords.altitude != null) {
+        body += ` Alt ${Math.round(fix.coords.altitude)}m`;
+      }
+
+      // iOS uses '&body=', Android uses '?body='
+      const sep = isIOS() ? '&' : '?';
+      return `sms:${PATROL_PHONE}${sep}body=${encodeURIComponent(body)}`;
+    }
+
+    function describeAccuracy(acc) {
+      if (acc <= GOOD_ACCURACY_M) return { text: 'Good GPS accuracy.', color: 'var(--green)' };
+      if (acc <= 50) return { text: 'Fair accuracy. You can send now; it may still improve.', color: 'var(--amber)' };
+      return { text: 'Low accuracy. Send now if urgent, or wait a moment in open sky.', color: 'var(--amber)' };
+    }
+
+    function onPosition(fix) {
+      clearTimeout(noFixTimer);
+      retryBtn.classList.add('hidden');
+
+      // Keep the most accurate fix seen so far
+      if (!bestFix || fix.coords.accuracy <= bestFix.coords.accuracy) {
+        bestFix = fix;
+      }
+
+      const lat = bestFix.coords.latitude.toFixed(6);
+      const lng = bestFix.coords.longitude.toFixed(6);
+      const acc = Math.round(bestFix.coords.accuracy);
+      const q = describeAccuracy(acc);
+
+      setStatus('Location found', 'var(--green)');
+      hintEl.textContent = q.text;
+      hintEl.style.color = q.color;
+      coordEl.textContent = `Lat: ${lat}, Lng: ${lng} (±${acc}m)`;
+
+      smsBtn.href = buildSmsUri(bestFix);
+      smsBtn.setAttribute('aria-disabled', 'false');
+
+      if (acc <= GOOD_ACCURACY_M) stopWatching();
+    }
+
+    function onError(err) {
+      clearTimeout(noFixTimer);
+      const messages = {
+        1: 'Location permission denied. Allow location for this site in your browser settings, then tap Retry.',
+        2: 'GPS position unavailable. Move to open sky if you can, then tap Retry.',
+        3: 'GPS timed out. Tap Retry.'
+      };
+      // If we already have a fix, keep it usable and just note the problem
+      if (bestFix) {
+        hintEl.textContent = 'GPS updates stopped. The last location shown can still be sent.';
+      } else {
+        setStatus(messages[err.code] || `Location error: ${err.message}`, 'var(--red)');
+      }
+      stopWatching();
+      retryBtn.classList.remove('hidden');
+    }
+
+    function stopWatching() {
+      if (watchId !== null) {
+        navigator.geolocation.clearWatch(watchId);
+        watchId = null;
+      }
+      clearTimeout(stopTimer);
+    }
+
+    function startWatching() {
+      stopWatching();
+      retryBtn.classList.add('hidden');
+
+      if (!window.isSecureContext) {
+        setStatus('This page must be opened over https:// for GPS to work.', 'var(--red)');
+        return;
+      }
+      if (!('geolocation' in navigator)) {
+        setStatus('Geolocation is not supported on this device.', 'var(--red)');
+        return;
+      }
+
+      if (!bestFix) setStatus('Requesting location… allow access if asked.');
+
+      watchId = navigator.geolocation.watchPosition(onPosition, onError, {
+        enableHighAccuracy: true,  // use the GPS receiver, not just Wi-Fi/cell
+        timeout: 30000,
+        maximumAge: 0
+      });
+
+      // Stop after a while to save battery; keep the best fix
+      stopTimer = setTimeout(() => {
+        stopWatching();
+        if (bestFix) {
+          hintEl.textContent += ' (GPS refinement paused. Tap Retry to refresh.)';
+        }
+        retryBtn.classList.remove('hidden');
+      }, MAX_WATCH_MS);
+
+      // If nothing arrives (e.g. permission prompt dismissed), don't leave the user stuck
+      noFixTimer = setTimeout(() => {
+        if (!bestFix) {
+          setStatus('Still waiting for GPS… check that Location is on and allowed for this site.');
+          retryBtn.classList.remove('hidden');
+        }
+      }, NO_FIX_HINT_MS);
+    }
+
+    retryBtn.addEventListener('click', startWatching);
+
+    // Show whether the phone has data. SMS only needs cell signal.
+    function updateNet() {
+      netEl.textContent = navigator.onLine
+        ? ''
+        : 'No data connection. That is OK: GPS and SMS still work.';
+    }
+    window.addEventListener('online', updateNet);
+    window.addEventListener('offline', updateNet);
+    updateNet();
+
+    // Cache the app so it opens with no data connection
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('sw.js').catch(err => console.warn('SW registration failed', err));
+      });
+    }
+
+    startWatching();
+  </script>
+</body>
+</html>
