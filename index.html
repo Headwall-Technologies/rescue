@@ -82,7 +82,7 @@
 </head>
 <body>
   <div class="card">
-    <h1>Ski Patrol Emergency</h1>
+    <h1>Cannon Ski Patrol Emergency</h1>
 
     <p id="status">Starting…</p>
     <p id="accuracyHint"></p>
@@ -144,7 +144,7 @@
       const acc = Math.round(fix.coords.accuracy);
       const time = new Date(fix.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
-      let body = `SKI PATROL RESCUE: I need assistance. ` +
+      let body = `CANNON SKI PATROL: I need assistance. ` +
                  `https://maps.google.com/?q=${lat},${lng} ` +
                  `(Lat ${lat}, Lng ${lng}, ±${acc}m, at ${time})`;
 
